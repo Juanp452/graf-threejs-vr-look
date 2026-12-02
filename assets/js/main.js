@@ -193,6 +193,12 @@ let micAnalyser = null, micData = null, micReady = false, micLevel = 0;
 let micStream = null, micContext = null, micNoiseFloor = 0.004, micCalibrationUntil = 0;
 let stealthTimer = 0;
 
+// --- Screamer / captura ---
+let caughtPending = false, caughtTimer = 0, caughtReason = '';
+let screamerBus = null, screamerSoundUntil = 0, activeScreamerSource = null;
+const audioStartOffsets = {};
+const SCREAMER_SOUND_LEN = 1.6;
+
 function getNoiseThreshold(){
   return isNightmare() ? 0.024 : 0.034;
 }
@@ -1842,7 +1848,7 @@ function hidePauseUI(){
 }
 
 function openPauseMenu(){
-  if(!playing || paused) return;
+  if(!playing || paused || caughtPending) return;
   paused = true;
   setRainActive(false);
   updatePauseSelection(0);
@@ -2041,6 +2047,11 @@ function calculateExpeditionScore(won, elapsed){
 function finishGame(won, reasonText){
   if(gameOverActive || (!playing && !renderer.xr.isPresenting)) return;
   gameOverActive = true;
+  // Pantalla final en silencio: corta el screamer y limpia su imagen
+  stopScreamerSound();
+  caughtPending = false;
+  screamerTimer = 0;
+  screamMat.opacity = 0;
   paused = true;
   playing = false;
   setMenuMusicActive(false);
@@ -2123,6 +2134,7 @@ function resetGame(){
   battery = 100; stamina = 100; exhausted = false; flashlightOn = true;
   timesHeard = 0; heardCooldown = 0; distanceWalked = 0;
   paused = false; gameOverActive = false; screamerTimer = 0; nextTpTimer = rand(5.5,9.5) / diffMultiplier;
+  caughtPending = false; caughtTimer = 0; stopScreamerSound();
   firstEncounterShown = false; firstEncounterTimer = 0;
   gameOverPanel3D.visible = false;
   vrPromptSprite.visible = false;
@@ -2162,15 +2174,13 @@ let musicLoopSource = null;
 let menuMusicGain = null;
 let lastStepSfxTime = 0;
 
-// Detecta automáticamente dónde empieza el sonido real del AudioBuffer (elimina silencios iniciales)
+// Detecta dónde empieza el sonido real del AudioBuffer (elimina silencios iniciales).
+// Se calcula UNA sola vez al decodificar el archivo (ver loadCustomAudioBuffers).
 function getAudioStartOffset(buffer){
   if(!buffer) return 0;
   const data = buffer.getChannelData(0);
-  const threshold = 0.015;
-  for(let i = 0; i < data.length; i += 64){
-    if(Math.abs(data[i]) > threshold){
-      return Math.max(0, (i / buffer.sampleRate) - 0.01);
-    }
+  for(let i = 0; i < data.length; i += 8){
+    if(Math.abs(data[i]) > 0.01) return Math.max(0, (i / buffer.sampleRate) - 0.005);
   }
   return 0;
 }
@@ -2255,6 +2265,8 @@ async function loadCustomAudioBuffers(){
       if(!res.ok) return;
       const arr = await res.arrayBuffer();
       customSfx[key] = await ac.decodeAudioData(arr);
+      // Se calcula una sola vez: el sonido arranca sin retraso al reproducirse
+      if(key === 'screamer' || key === 'trueno') audioStartOffsets[key] = getAudioStartOffset(customSfx[key]);
     }catch(err){
       console.warn(`No se pudo cargar ${url}, usando sonido sintetizado de respaldo.`);
     }
@@ -2308,6 +2320,9 @@ function initAudio(){
   musicBus.connect(master);
   ambienceBus.connect(master);
   effectsBus.connect(master);
+  // Bus dedicado al screamer: permite cortarlo al instante (pantalla de pérdida en silencio)
+  screamerBus = ac.createGain();
+  screamerBus.connect(effectsBus);
   applyAudioMix();
 
   const bufSize = ac.sampleRate * 2;
@@ -2573,16 +2588,36 @@ function musicTone(frequency, duration, type='sine', volume=0.04, panValue=0, wh
   oscillator.stop(now + duration + 0.03);
 }
 
+// Corta el screamer al instante (usado al mostrar la pantalla de pérdida)
+function stopScreamerSound(){
+  if(!screamerBus) return;
+  const now = ac.currentTime;
+  screamerBus.gain.cancelScheduledValues(now);
+  screamerBus.gain.setValueAtTime(screamerBus.gain.value, now);
+  screamerBus.gain.linearRampToValueAtTime(0.0001, now + 0.05);
+  try{ activeScreamerSource?.stop(now + 0.07); }catch{}
+  activeScreamerSource = null;
+  screamerSoundUntil = 0;
+}
+
 function playOriginalSlenderScreamerSound(){
-  if(!ac) return;
+  if(!ac || !screamerBus) return;
   if(ac.state === 'suspended') ac.resume().catch(()=>{});
+  const now = ac.currentTime;
+  if(now < screamerSoundUntil) return;            // evita sonido doble / eco
+  screamerBus.gain.cancelScheduledValues(now);
+  screamerBus.gain.setValueAtTime(1, now);
+
   if(customSfx.screamer){
-    const startOffset = getAudioStartOffset(customSfx.screamer);
-    playCustomBuffer(customSfx.screamer, effectsBus, 1.0, 1.0, startOffset, 1.6);
+    const src = ac.createBufferSource();
+    src.buffer = customSfx.screamer;
+    src.connect(screamerBus);
+    src.start(now, audioStartOffsets.screamer ?? 0, SCREAMER_SOUND_LEN);
+    activeScreamerSource = src;
+    screamerSoundUntil = now + SCREAMER_SOUND_LEN;
     return;
   }
   if(!noiseBuffer) return;
-  const now = ac.currentTime;
 
   const staticSrc = ac.createBufferSource();
   staticSrc.buffer = noiseBuffer;
@@ -2590,18 +2625,24 @@ function playOriginalSlenderScreamerSound(){
   staticFilter.type = 'lowpass';
   staticFilter.frequency.setValueAtTime(1250, now);
   staticFilter.Q.value = 0.65;
-
   const staticGain = ac.createGain();
   staticGain.gain.setValueAtTime(0.16, now);
   staticGain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
-
-  staticSrc.connect(staticFilter).connect(staticGain).connect(effectsBus);
+  staticSrc.connect(staticFilter).connect(staticGain).connect(screamerBus);
   staticSrc.start(now);
   staticSrc.stop(now + 0.95);
 
   [55.0, 58.27, 82.41, 116.54, 233.08].forEach(freq=>{
-    tone(freq, 0.72, 'sawtooth', 0.15, 0.78, 0);
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'sawtooth';
+    o.frequency.setValueAtTime(freq, now);
+    o.frequency.exponentialRampToValueAtTime(freq * 0.78, now + 0.72);
+    g.gain.setValueAtTime(0.15, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
+    o.connect(g).connect(screamerBus);
+    o.start(now); o.stop(now + 0.75);
   });
+  screamerSoundUntil = now + 0.95;
 }
 
 function sfx(n){
@@ -2665,7 +2706,7 @@ function sfx(n){
   }
   if(n==='thunder'){
     if(customSfx.trueno){
-      const startOffset = getAudioStartOffset(customSfx.trueno);
+      const startOffset = audioStartOffsets.trueno ?? 0;
       playCustomBuffer(customSfx.trueno, ambienceBus, 0.95, rand(0.95, 1.05), startOffset);
       return;
     }
@@ -2677,7 +2718,7 @@ function sfx(n){
     tone(620, 0.04, 'square', 0.15, 0, 0.04);
   }
   if(n==='win')  [220,261.6,329.6,440].forEach((f,i)=>tone(f,.3,'triangle',.2,0,i*.18));
-  if(n==='lose') playOriginalSlenderScreamerSound();
+  // 'lose' ya no reproduce nada: la pantalla de pérdida queda en silencio
 }
 
 renderer.xr.addEventListener('sessionstart',()=>{
@@ -2909,7 +2950,7 @@ document.addEventListener('visibilitychange',()=>{
 });
 
 function move(dt){
-  if(!playing || paused) return;
+  if(!playing || paused || caughtPending) return;
   if(invertControlsTimer > 0) invertControlsTimer -= dt;
 
   camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize(); right.crossVectors(fwd,UP);
@@ -3042,7 +3083,7 @@ function updateItems(t){
       takeBat = true;
     }
 
-    if(takeBat && playing && !paused){
+    if(takeBat && playing && !paused && !caughtPending){
       scene.remove(b.m); batteries.splice(i, 1);
       battery = Math.min(100, battery + (isNightmare() ? 30 : 40));
       sfx('battery');
@@ -3087,7 +3128,7 @@ function updateItems(t){
       got = true;
     }
 
-    if(got && playing && !paused){
+    if(got && playing && !paused && !caughtPending){
       scene.remove(p.m); pages.splice(i,1);
       pagesFound++;
       sfx('page');
@@ -3183,7 +3224,10 @@ function triggerForestEvent(){
 function triggerScreamer(){
   screamerTimer = 0.95;
   if(isNightmare()) invertControlsTimer = 3.5;
-  sfx('screamer');
+  sfx('screamer');                                  // primero el sonido: sin retraso
+  staticSwapTimer = 0;                              // la cara aparece desde el primer frame
+  screamMat.map = staticTexturesJumpscare[staticFrameIdx];
+  screamMat.opacity = 0.98;
   ctrls.forEach(c=>pulse(c, 1.0, 500));
   camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
   camera.getWorldPosition(head);
@@ -3191,9 +3235,41 @@ function triggerScreamer(){
   slender.lookAt(head.x, 0, head.z);
 }
 
+// Captura: el screamer suena y se ve UNA vez, el juego se congela y después
+// aparece la pantalla de pérdida en silencio.
+function beginCaughtSequence(reason){
+  if(caughtPending || gameOverActive) return;
+  caughtPending = true;
+  caughtReason = reason;
+  hideFirstEncounter();
+  phantomSlender.visible = false;
+  vrPromptSprite.visible = false;
+  const alreadyScreaming = screamerTimer > 0;
+  if(!alreadyScreaming) triggerScreamer();
+  caughtTimer = alreadyScreaming ? screamerTimer + 0.15 : 1.1;
+}
+
+function finishCaught(){
+  caughtPending = false;
+  stopScreamerSound();                 // pantalla de pérdida en silencio
+  screamerTimer = 0;
+  screamMat.opacity = 0;
+  drawPanel('TE ATRAPO...');
+  finishGame(false, caughtReason);
+}
+
 function updateSlender(dt, t){
   camera.getWorldPosition(head);
   camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+
+  if(caughtPending){
+    caughtTimer -= dt;
+    slender.lookAt(head.x, 0, head.z);
+    updateScreamerPlane(dt, 1, true);
+    updateVhsEffect(1);
+    if(caughtTimer <= 0) finishCaught();
+    return;
+  }
 
   const dx = head.x - slender.position.x, dz = head.z - slender.position.z;
   const dist = Math.hypot(dx,dz);
@@ -3327,12 +3403,7 @@ function updateSlender(dt, t){
     screamMat.opacity = 0;
   }
 
-  if(sanity <= 0){
-    sfx('lose');
-    updateScreamerPlane(dt, 1, true);
-    drawPanel('TE ATRAPO...');
-    finishGame(false, 'SLENDERMAN TE ATRAPÓ');
-  }
+  if(sanity <= 0) beginCaughtSequence('SLENDERMAN TE ATRAPÓ');
 }
 
 /* ================= Bucle principal ================= */
@@ -3362,7 +3433,7 @@ renderer.setAnimationLoop(()=>{
 
   if(playing && !paused){
     updateSlender(dt, t);
-    timeLeft -= dt;
+    if(!caughtPending) timeLeft -= dt;
 
     // Relámpagos periódicos sincronizados con el sonido del trueno
     lightningTimer -= dt;
@@ -3387,8 +3458,8 @@ renderer.setAnimationLoop(()=>{
       updatePageSignalUI();
       panelRefreshTimer = 0.16;
     }
-    if(timeLeft<=0){
-      sfx('lose'); drawPanel('FIN DEL TIEMPO');
+    if(timeLeft<=0 && !caughtPending){
+      drawPanel('FIN DEL TIEMPO');
       finishGame(false, 'SE AGOTÓ EL TIEMPO');
     }
   } else if(!playing){
@@ -3446,3 +3517,53 @@ renderer.setAnimationLoop(()=>{
 
   renderer.render(scene,camera);
 });
+/* ================= Puente de Extensión hacia main_2.js ================= */
+export const GameCore = {
+  THREE,
+  scene,
+  camera,
+  renderer,
+  dolly,
+  slender,
+  tentacles,
+  flashlight,
+  flashRig,
+  colliders,
+  hidingSpots,
+  pages,
+  batteries,
+  sfx,
+  tone,
+  musicTone,
+  pannedNoise,
+  drawPanel,
+  teleportSlender,
+  triggerScreamer,
+  beginCaughtSequence,
+  finishGame,
+  resetGame,
+  getState: () => ({
+    playing,
+    paused,
+    gameOverActive,
+    caughtPending,
+    pagesFound,
+    timeLeft,
+    sanity,
+    battery,
+    stamina,
+    flashlightOn,
+    currentZone,
+    isNightmare: isNightmare()
+  }),
+  setState: (patch) => {
+    if (typeof patch.sanity === 'number') sanity = Math.max(0, Math.min(100, patch.sanity));
+    if (typeof patch.battery === 'number') battery = Math.max(0, Math.min(100, patch.battery));
+    if (typeof patch.stamina === 'number') stamina = Math.max(0, Math.min(100, patch.stamina));
+    if (typeof patch.timeLeft === 'number') timeLeft = Math.max(0, patch.timeLeft);
+    if (typeof patch.flashlightOn === 'boolean') flashlightOn = patch.flashlightOn;
+    if (typeof patch.invertControlsTimer === 'number') invertControlsTimer = patch.invertControlsTimer;
+  }
+};
+
+window.GameCore = GameCore;
