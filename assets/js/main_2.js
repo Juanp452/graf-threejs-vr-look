@@ -27,7 +27,7 @@ const {
 } = GameCore;
 
 /* ================= MÓDULO DE EXPANSIÓN (main_2.js) ================= */
-console.log('✅ main_2.js cargado: Fix Pausa Quest 3S + Giro Fluido + Audio Lluvia/Pasos');
+console.log('✅ main_2.js cargado: Pausa VR + Giro Fluido + Audio Lluvia/Pasos/Screamer');
 
 let manualPauseAllowed = false;
 
@@ -38,12 +38,25 @@ window.addEventListener('keydown', (e) => {
   }
 }, true);
 
-// 2. Desbloqueo y refuerzo de Audio (Lluvia + Pasos) en PC y Meta Quest 3S
+// 2. Desbloqueo y refuerzo de Audio (Lluvia + Pasos + Screamer) en PC y Meta Quest 3S
 let modAudioCtx = null;
 let modRainNode = null;
 let modRainGain = null;
 let modRainBuffer = null;
 let modStepBuffer = null;
+let modScreamerBuffer = null;
+let modScreamerOffset = 0;
+let modScreamerSource = null;
+let modScreamerCooldown = 0;
+
+function detectAudioStart(buffer) {
+  if (!buffer) return 0;
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i += 8) {
+    if (Math.abs(data[i]) > 0.01) return Math.max(0, (i / buffer.sampleRate) - 0.005);
+  }
+  return 0;
+}
 
 async function ensureExpansionAudio() {
   if (!modAudioCtx) {
@@ -51,7 +64,7 @@ async function ensureExpansionAudio() {
     if (!Ctx) return;
     modAudioCtx = new Ctx();
 
-    // Crear ruido de lluvia continuo de respaldo inmediato
+    // Ruido de lluvia de respaldo inmediato
     const sr = modAudioCtx.sampleRate;
     const buf = modAudioCtx.createBuffer(1, sr * 3, sr);
     const ch = buf.getChannelData(0);
@@ -63,26 +76,30 @@ async function ensureExpansionAudio() {
     }
     modRainBuffer = buf;
 
-    // Intentar cargar los MP3 reales del proyecto
+    // Cargar los MP3 reales (lluvia, pasos y screamer)
     try {
-      const [rainRes, stepRes] = await Promise.all([
+      const [rainRes, stepRes, screamRes] = await Promise.all([
         fetch('./assets/audio/lluvia.mp3'),
-        fetch('./assets/audio/pasos.mp3')
+        fetch('./assets/audio/pasos.mp3'),
+        fetch('./assets/audio/screamer.mp3')
       ]);
+
       if (rainRes.ok) {
-        const ab = await rainRes.arrayBuffer();
-        modRainBuffer = await modAudioCtx.decodeAudioData(ab);
+        modRainBuffer = await modAudioCtx.decodeAudioData(await rainRes.arrayBuffer());
         if (modRainNode) {
           try { modRainNode.stop(); modRainNode.disconnect(); } catch {}
           modRainNode = null;
         }
       }
       if (stepRes.ok) {
-        const ab = await stepRes.arrayBuffer();
-        modStepBuffer = await modAudioCtx.decodeAudioData(ab);
+        modStepBuffer = await modAudioCtx.decodeAudioData(await stepRes.arrayBuffer());
+      }
+      if (screamRes.ok) {
+        modScreamerBuffer = await modAudioCtx.decodeAudioData(await screamRes.arrayBuffer());
+        modScreamerOffset = detectAudioStart(modScreamerBuffer);
       }
     } catch (err) {
-      console.warn('Usando audio ambiental de respaldo en main_2.js');
+      console.warn('Usando audio sintetizado de respaldo en main_2.js');
     }
   }
 
@@ -132,7 +149,6 @@ function playExpansionStep(isSprinting) {
     return;
   }
 
-  // Pisada sobre tierra/hojarasca sintetizada si pasos.mp3 no está disponible
   const dur = 0.09;
   const buf = modAudioCtx.createBuffer(1, Math.floor(modAudioCtx.sampleRate * dur), modAudioCtx.sampleRate);
   const data = buf.getChannelData(0);
@@ -148,6 +164,61 @@ function playExpansionStep(isSprinting) {
   g.gain.value = isSprinting ? 0.28 : 0.18;
   src.connect(flt).connect(g).connect(modAudioCtx.destination);
   src.start(now);
+}
+
+function playExpansionScreamer() {
+  if (!modAudioCtx || modScreamerCooldown > 0) return;
+  if (modAudioCtx.state === 'suspended') modAudioCtx.resume().catch(() => {});
+
+  const now = modAudioCtx.currentTime;
+  modScreamerCooldown = 1.6;
+
+  // Si hay screamer.mp3 cargado, reproducirlo con volumen alto y directo
+  if (modScreamerBuffer) {
+    const src = modAudioCtx.createBufferSource();
+    src.buffer = modScreamerBuffer;
+    const g = modAudioCtx.createGain();
+    g.gain.setValueAtTime(1.0, now);
+    src.connect(g).connect(modAudioCtx.destination);
+    src.start(now, modScreamerOffset, 1.55);
+    modScreamerSource = src;
+    return;
+  }
+
+  // Respaldo sintetizado de impacto fuerte (estática + disonancia grave/aguda)
+  const dur = 1.1;
+  const buf = modAudioCtx.createBuffer(1, Math.floor(modAudioCtx.sampleRate * dur), modAudioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < data.length; i++) {
+    data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.65));
+  }
+  const noise = modAudioCtx.createBufferSource();
+  noise.buffer = buf;
+  const nGain = modAudioCtx.createGain();
+  nGain.gain.setValueAtTime(0.45, now);
+  nGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+  noise.connect(nGain).connect(modAudioCtx.destination);
+  noise.start(now);
+
+  [55, 61.7, 110, 233.08, 466.16].forEach((freq) => {
+    const osc = modAudioCtx.createOscillator();
+    const g = modAudioCtx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(freq, now);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.72, now + 0.95);
+    g.gain.setValueAtTime(0.22, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.95);
+    osc.connect(g).connect(modAudioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 1.0);
+  });
+}
+
+function stopExpansionScreamer() {
+  if (modScreamerSource) {
+    try { modScreamerSource.stop(); modScreamerSource.disconnect(); } catch {}
+    modScreamerSource = null;
+  }
 }
 
 // Activar audio en cualquier clic, tecla o inicio de sesión VR
@@ -190,11 +261,15 @@ function applySmoothVRTurn(dt) {
   }
 }
 
-// 4. Detección de desplazamiento real del jugador para disparar pasos sincronizados
+// 4. Detección de desplazamiento real y disparadores de Screamer
 const prevPlayerPos = new THREE.Vector3();
 const currPlayerPos = new THREE.Vector3();
+const playerFwd = new THREE.Vector3();
+const toSlender = new THREE.Vector3();
 let hasPrevPos = false;
 let stepDistanceAccum = 0;
+let prevSanity = 100;
+let wasCaught = false;
 
 const modClock = new THREE.Clock();
 
@@ -202,6 +277,19 @@ function updateExpansion() {
   const dt = Math.min(modClock.getDelta(), 0.05);
   const state = GameCore.getState();
   const inVR = renderer.xr.isPresenting;
+
+  if (modScreamerCooldown > 0) modScreamerCooldown -= dt;
+
+  // Cortar el screamer en cuanto aparezca la pantalla de derrota (pantalla final en silencio)
+  if (state.gameOverActive) {
+    stopExpansionScreamer();
+  }
+
+  // Disparar sonido del screamer al entrar en captura o al sufrir el golpe repentino de cordura
+  if (state.caughtPending && !wasCaught) {
+    playExpansionScreamer();
+  }
+  wasCaught = state.caughtPending;
 
   // Evitar pausa fantasma en Quest 3S
   if (inVR && state.playing && state.paused && !state.gameOverActive && !state.caughtPending) {
@@ -220,8 +308,26 @@ function updateExpansion() {
       applySmoothVRTurn(dt);
     }
 
-    // Calcular distancia recorrida en este frame para sincronizar pasos
     camera.getWorldPosition(currPlayerPos);
+
+    // Detectar si Slenderman acaba de aplicar el susto repentino (-36 * diffMultiplier de cordura)
+    if (prevSanity - state.sanity > 25) {
+      playExpansionScreamer();
+    }
+
+    // Respaldo: si Slenderman se te aparece justo enfrente a menos de 2.3m
+    camera.getWorldDirection(playerFwd);
+    playerFwd.y = 0;
+    playerFwd.normalize();
+    toSlender.subVectors(slender.position, currPlayerPos);
+    const distSlender = Math.hypot(toSlender.x, toSlender.z);
+    toSlender.y = 0;
+    toSlender.normalize();
+    if (distSlender < 2.25 && playerFwd.dot(toSlender) > 0.55) {
+      playExpansionScreamer();
+    }
+
+    // Calcular distancia recorrida para sincronizar pasos
     if (hasPrevPos) {
       const moved = Math.hypot(currPlayerPos.x - prevPlayerPos.x, currPlayerPos.z - prevPlayerPos.z);
       if (moved > 0.001 && moved < 1.5) {
@@ -243,6 +349,7 @@ function updateExpansion() {
     stepDistanceAccum = 0;
   }
 
+  prevSanity = state.sanity;
   requestAnimationFrame(updateExpansion);
 }
 
