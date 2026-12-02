@@ -27,7 +27,7 @@ const {
 } = GameCore;
 
 /* ================= MÓDULO DE EXPANSIÓN (main_2.js) ================= */
-console.log('✅ main_2.js cargado: Pausa VR + Giro Fluido + Audio Lluvia/Pasos/Screamer');
+console.log('✅ main_2.js cargado: Pausa VR + Giro Fluido + Audio Completo (Lluvia/Pasos/Screamer)');
 
 let manualPauseAllowed = false;
 
@@ -171,26 +171,29 @@ function playExpansionScreamer() {
   if (modAudioCtx.state === 'suspended') modAudioCtx.resume().catch(() => {});
 
   const now = modAudioCtx.currentTime;
-  modScreamerCooldown = 1.6;
 
-  // Si hay screamer.mp3 cargado, reproducirlo con volumen alto y directo
+  // Si hay screamer.mp3 cargado, reproducirlo COMPLETO sin recortar duración
   if (modScreamerBuffer) {
+    const fullDuration = Math.max(0.5, modScreamerBuffer.duration - modScreamerOffset);
+    modScreamerCooldown = fullDuration + 0.2;
+
     const src = modAudioCtx.createBufferSource();
     src.buffer = modScreamerBuffer;
     const g = modAudioCtx.createGain();
     g.gain.setValueAtTime(1.0, now);
     src.connect(g).connect(modAudioCtx.destination);
-    src.start(now, modScreamerOffset, 1.55);
+    src.start(now, modScreamerOffset);
     modScreamerSource = src;
     return;
   }
 
-  // Respaldo sintetizado de impacto fuerte (estática + disonancia grave/aguda)
-  const dur = 1.1;
+  // Respaldo sintetizado si screamer.mp3 no está disponible
+  modScreamerCooldown = 1.6;
+  const dur = 1.4;
   const buf = modAudioCtx.createBuffer(1, Math.floor(modAudioCtx.sampleRate * dur), modAudioCtx.sampleRate);
   const data = buf.getChannelData(0);
   for (let i = 0; i < data.length; i++) {
-    data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.65));
+    data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.75));
   }
   const noise = modAudioCtx.createBufferSource();
   noise.buffer = buf;
@@ -205,12 +208,12 @@ function playExpansionScreamer() {
     const g = modAudioCtx.createGain();
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(freq, now);
-    osc.frequency.exponentialRampToValueAtTime(freq * 0.72, now + 0.95);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.72, now + 1.25);
     g.gain.setValueAtTime(0.22, now);
-    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.95);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 1.25);
     osc.connect(g).connect(modAudioCtx.destination);
     osc.start(now);
-    osc.stop(now + 1.0);
+    osc.stop(now + 1.3);
   });
 }
 
@@ -280,12 +283,12 @@ function updateExpansion() {
 
   if (modScreamerCooldown > 0) modScreamerCooldown -= dt;
 
-  // Cortar el screamer en cuanto aparezca la pantalla de derrota (pantalla final en silencio)
-  if (state.gameOverActive) {
+  // Solo cortar el screamer si el jugador reinicia o vuelve al menú, dejando que termine entero al perder
+  if (!state.playing && !state.gameOverActive && !state.caughtPending) {
     stopExpansionScreamer();
   }
 
-  // Disparar sonido del screamer al entrar en captura o al sufrir el golpe repentino de cordura
+  // Disparar sonido del screamer al entrar en captura
   if (state.caughtPending && !wasCaught) {
     playExpansionScreamer();
   }
@@ -315,7 +318,7 @@ function updateExpansion() {
       playExpansionScreamer();
     }
 
-    // Respaldo: si Slenderman se te aparece justo enfrente a menos de 2.3m
+    // Respaldo: si Slenderman se te aparece justo enfrente a menos de 2.25m
     camera.getWorldDirection(playerFwd);
     playerFwd.y = 0;
     playerFwd.normalize();
