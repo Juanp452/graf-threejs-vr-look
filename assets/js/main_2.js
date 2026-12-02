@@ -27,7 +27,7 @@ const {
 } = GameCore;
 
 /* ================= MÓDULO DE EXPANSIÓN (main_2.js) ================= */
-console.log('✅ main_2.js cargado: Pausa VR + Giro Fluido + Audio Completo (Lluvia/Pasos/Screamer)');
+console.log('✅ main_2.js cargado: Screamer Completo + Audio VR + Giro Fluido');
 
 let manualPauseAllowed = false;
 
@@ -47,6 +47,7 @@ let modStepBuffer = null;
 let modScreamerBuffer = null;
 let modScreamerOffset = 0;
 let modScreamerSource = null;
+let modScreamerActive = false;
 let modScreamerCooldown = 0;
 
 function detectAudioStart(buffer) {
@@ -167,33 +168,41 @@ function playExpansionStep(isSprinting) {
 }
 
 function playExpansionScreamer() {
-  if (!modAudioCtx || modScreamerCooldown > 0) return;
+  if (!modAudioCtx || modScreamerActive || modScreamerCooldown > 0) return;
   if (modAudioCtx.state === 'suspended') modAudioCtx.resume().catch(() => {});
 
   const now = modAudioCtx.currentTime;
 
-  // Si hay screamer.mp3 cargado, reproducirlo COMPLETO sin recortar duración
+  // Reproducir screamer.mp3 COMPLETO de principio a fin sin interrupciones
   if (modScreamerBuffer) {
     const fullDuration = Math.max(0.5, modScreamerBuffer.duration - modScreamerOffset);
-    modScreamerCooldown = fullDuration + 0.2;
+    modScreamerActive = true;
+    modScreamerCooldown = fullDuration + 0.3;
 
     const src = modAudioCtx.createBufferSource();
     src.buffer = modScreamerBuffer;
     const g = modAudioCtx.createGain();
     g.gain.setValueAtTime(1.0, now);
     src.connect(g).connect(modAudioCtx.destination);
+
+    src.onended = () => {
+      modScreamerActive = false;
+      modScreamerSource = null;
+    };
+
     src.start(now, modScreamerOffset);
     modScreamerSource = src;
     return;
   }
 
-  // Respaldo sintetizado si screamer.mp3 no está disponible
-  modScreamerCooldown = 1.6;
-  const dur = 1.4;
+  // Respaldo sintetizado si screamer.mp3 aún no cargó
+  modScreamerActive = true;
+  modScreamerCooldown = 2.0;
+  const dur = 1.8;
   const buf = modAudioCtx.createBuffer(1, Math.floor(modAudioCtx.sampleRate * dur), modAudioCtx.sampleRate);
   const data = buf.getChannelData(0);
   for (let i = 0; i < data.length; i++) {
-    data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.75));
+    data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.85));
   }
   const noise = modAudioCtx.createBufferSource();
   noise.buffer = buf;
@@ -201,6 +210,7 @@ function playExpansionScreamer() {
   nGain.gain.setValueAtTime(0.45, now);
   nGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
   noise.connect(nGain).connect(modAudioCtx.destination);
+  noise.onended = () => { modScreamerActive = false; };
   noise.start(now);
 
   [55, 61.7, 110, 233.08, 466.16].forEach((freq) => {
@@ -208,21 +218,26 @@ function playExpansionScreamer() {
     const g = modAudioCtx.createGain();
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(freq, now);
-    osc.frequency.exponentialRampToValueAtTime(freq * 0.72, now + 1.25);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.72, now + 1.6);
     g.gain.setValueAtTime(0.22, now);
-    g.gain.exponentialRampToValueAtTime(0.0001, now + 1.25);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 1.6);
     osc.connect(g).connect(modAudioCtx.destination);
     osc.start(now);
-    osc.stop(now + 1.3);
+    osc.stop(now + 1.65);
   });
 }
 
-function stopExpansionScreamer() {
-  if (modScreamerSource) {
-    try { modScreamerSource.stop(); modScreamerSource.disconnect(); } catch {}
-    modScreamerSource = null;
-  }
-}
+// Al pulsar "Reintentar" o "Volver al menú", permitir que futuros screamers vuelvan a sonar
+['btn-end-restart', 'btn-retry', 'btn-start-pc', 'btn-pause-restart', 'btn-pause-menu'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('click', () => {
+    if (modScreamerSource) {
+      try { modScreamerSource.stop(); modScreamerSource.disconnect(); } catch {}
+      modScreamerSource = null;
+    }
+    modScreamerActive = false;
+    modScreamerCooldown = 0;
+  });
+});
 
 // Activar audio en cualquier clic, tecla o inicio de sesión VR
 ['pointerdown', 'keydown'].forEach((ev) => {
@@ -283,12 +298,7 @@ function updateExpansion() {
 
   if (modScreamerCooldown > 0) modScreamerCooldown -= dt;
 
-  // Solo cortar el screamer si el jugador reinicia o vuelve al menú, dejando que termine entero al perder
-  if (!state.playing && !state.gameOverActive && !state.caughtPending) {
-    stopExpansionScreamer();
-  }
-
-  // Disparar sonido del screamer al entrar en captura
+  // Disparar screamer completo al ser atrapado (no se detiene aunque aparezca el panel final)
   if (state.caughtPending && !wasCaught) {
     playExpansionScreamer();
   }
